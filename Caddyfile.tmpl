@@ -1,0 +1,12 @@
+# 由 deploy.sh 根据 .env 自动生成（请修改 .env 后运行 ./deploy.sh render 或 ./deploy.sh up）
+__SITE_ADDRESS__ {
+    encode gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+__ROUTE_BLOCK__
+}

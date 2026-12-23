@@ -1,0 +1,64 @@
+# NowCraft 容器编排文件
+# 支持 3 种部署模式（通过 DEPLOY_MODE 与 --profile 切换）：
+#   1. caddy  (推荐): 独立域名 + 自动申请/续期 Let's Encrypt HTTPS
+#   2. ssl          : 自定义 HTTPS 端口 + 复用服务器已有 SSL 证书 (Nginx)
+#   3. proxy        : 仅启动 app 容器，挂接现有 Caddy / Nginx 443 反向代理
+#
+# 日常请直接使用 ./deploy.sh 管理，脚本会自动识别模式与端口配置。
+
+services:
+  app:
+    build: .
+    container_name: nowcraft-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /app/data
+      FRONTEND_DIST_DIR: /app/frontend/dist
+    ports:
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: nowcraft-caddy
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    profiles:
+      - caddy
+
+  nginx-ssl:
+    image: nginx:alpine
+    container_name: nowcraft-nginx
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${HTTPS_PORT:-8443}:${HTTPS_PORT:-8443}"
+    volumes:
+      - ./nginx/docker-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${SSL_CERTS_DIR:-/etc/letsencrypt}:/etc/nginx/ssl:ro
+    profiles:
+      - ssl
+
+volumes:
+  caddy_data:
+  caddy_config:

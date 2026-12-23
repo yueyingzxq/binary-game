@@ -1,0 +1,41 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+*.bak
+*.bak-*
+
+# Runtime data & SQLite
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Generated gateway configs
+Caddyfile
+nginx/docker-nginx.conf
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+venv/
+.venv/
+
+# Node / Frontend build
+frontend/node_modules/
+frontend/dist/
+
+# Backups & migration bundles
+backups/
+*.tar.gz
+*.tgz
+*.sql
+*.sql.gz
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
