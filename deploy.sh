@@ -794,9 +794,11 @@ EOF
             fi
             cat > "$APP_DIR/nginx/docker-nginx.conf" <<EOF
 server {
-    listen ${https_port} ssl http2;
-    listen [::]:${https_port} ssl http2;
+    listen ${https_port} ssl;
+    listen [::]:${https_port} ssl;
+    http2 on;
     server_name ${domain};
+    error_page 497 =301 https://\$http_host\$request_uri;
     ssl_certificate     /etc/nginx/ssl/${cert_file};
     ssl_certificate_key /etc/nginx/ssl/${key_file};
     ssl_protocols       TLSv1.2 TLSv1.3;

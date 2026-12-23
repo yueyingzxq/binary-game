@@ -1,8 +1,12 @@
 # 由 deploy.sh 根据 .env 自动生成（请修改 .env 后运行 ./deploy.sh render 或 ./deploy.sh up）
 server {
-    listen __HTTPS_PORT__ ssl http2;
-    listen [::]:__HTTPS_PORT__ ssl http2;
+    listen __HTTPS_PORT__ ssl;
+    listen [::]:__HTTPS_PORT__ ssl;
+    http2 on;
     server_name __DOMAIN_NAME__;
+
+    # 如果用户误用 http://域名:端口 访问此 HTTPS 端口，自动 301 重定向到 https://
+    error_page 497 =301 https://$http_host$request_uri;
 
     ssl_certificate     /etc/nginx/ssl/__SSL_CERT_FILE__;
     ssl_certificate_key /etc/nginx/ssl/__SSL_KEY_FILE__;
