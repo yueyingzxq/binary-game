@@ -419,11 +419,11 @@ issue_new_certificate() {
             esac
 
             info "正在通过 ${dns_plugin} 申请 ${domain} 证书..."
-            "$ACME_SH" --issue --server letsencrypt --dns "$dns_plugin" -d "$domain" --keylength ec-256 || return 1
+            "$ACME_SH" --issue --server letsencrypt --dns "$dns_plugin" -d "$domain" --keylength ec-384 || return 1
             ;;
         2)
             info "正在生成 DNS-01 手动验证 TXT 记录..."
-            "$ACME_SH" --issue --server letsencrypt --dns -d "$domain" --keylength ec-256 \
+            "$ACME_SH" --issue --server letsencrypt --dns -d "$domain" --keylength ec-384 \
                 --yes-I-know-dns-manual-mode-enough-go-ahead-please || true
             echo ""
             warn "请在你的域名 DNS 控制台添加上面提示的 _acme-challenge.${domain} TXT 记录。"
@@ -436,7 +436,7 @@ issue_new_certificate() {
                 warn "80 端口当前仍被占用，若申请失败请改用 DNS-01 验证或先释放 80 端口。"
             fi
             info "正在通过 HTTP-01 Standalone 申请 ${domain} 证书..."
-            "$ACME_SH" --issue --server letsencrypt -d "$domain" --standalone --keylength ec-256 || return 1
+            "$ACME_SH" --issue --server letsencrypt -d "$domain" --standalone --keylength ec-384 || return 1
             ;;
     esac
 
