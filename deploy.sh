@@ -423,13 +423,22 @@ issue_new_certificate() {
             ;;
         2)
             info "正在生成 DNS-01 手动验证 TXT 记录..."
-            "$ACME_SH" --issue --server letsencrypt --dns -d "$domain" --keylength ec-384 \
-                --yes-I-know-dns-manual-mode-enough-go-ahead-please || true
-            echo ""
-            warn "请在你的域名 DNS 控制台添加上面提示的 _acme-challenge.${domain} TXT 记录。"
-            read -r -p "添加并等待生效（一般 1~2 分钟）后，按回车继续验证..." _
-            "$ACME_SH" --renew -d "$domain" --ecc \
-                --yes-I-know-dns-manual-mode-enough-go-ahead-please || return 1
+            local dns_out
+            dns_out=$("$ACME_SH" --issue --server letsencrypt --dns -d "$domain" --keylength ec-384 \
+                --yes-I-know-dns-manual-mode-enough-go-ahead-please 2>&1) || true
+            echo "$dns_out"
+            if echo "$dns_out" | grep -qE "Cert success|Your cert is in"; then
+                ok "证书已直接签发成功！"
+            elif echo "$dns_out" | grep -qE "TXT value|Add the following TXT record"; then
+                echo ""
+                warn "请在你的域名 DNS 控制台添加上面提示的 _acme-challenge.${domain} TXT 记录。"
+                read -r -p "添加并等待生效（一般 1~2 分钟）后，按回车继续验证..." _
+                "$ACME_SH" --renew -d "$domain" --ecc \
+                    --yes-I-know-dns-manual-mode-enough-go-ahead-please || return 1
+            else
+                err "未能生成 TXT 验证记录，请根据上方 acme.sh 输出排查后重试。"
+                return 1
+            fi
             ;;
         3)
             if [ "$port80_busy" -eq 1 ]; then
