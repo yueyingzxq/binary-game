@@ -255,7 +255,14 @@ def test_admin_login_rate_limit(tmp_path: Path):
 
 
 def test_subpath_base_path_dual_mode(tmp_path: Path):
-    app = create_app(_make_settings(tmp_path, base_path="/studio"))
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    (assets_dir / "app.css").write_text("body{color:#000;}", encoding="utf-8")
+    (dist_dir / "favicon.svg").write_text("<svg></svg>", encoding="utf-8")
+
+    app = create_app(_make_settings(tmp_path, base_path="/studio", dist_dir=dist_dir))
     client = TestClient(app)
 
     # /studio -> 307 /studio/
@@ -268,6 +275,28 @@ def test_subpath_base_path_dual_mode(tmp_path: Path):
     assert html_resp.status_code == 200
     assert '<base href="/studio/" />' in html_resp.text
     assert '"basePath": "/studio"' in html_resp.text
+
+    # Static assets served properly under BASE_PATH and proxy-stripped path
+    js_prefixed = client.get("/studio/assets/app.js")
+    assert js_prefixed.status_code == 200
+    assert js_prefixed.text == "console.log('ok');"
+
+    css_prefixed = client.get("/studio/assets/app.css")
+    assert css_prefixed.status_code == 200
+    assert css_prefixed.text == "body{color:#000;}"
+
+    js_stripped = client.get("/assets/app.js")
+    assert js_stripped.status_code == 200
+    assert js_stripped.text == "console.log('ok');"
+
+    fav = client.get("/studio/favicon.svg")
+    assert fav.status_code == 200
+    assert fav.text == "<svg></svg>"
+
+    # Deep SPA route returns index.html with injected base href
+    admin_html = client.get("/studio/admin")
+    assert admin_html.status_code == 200
+    assert '<base href="/studio/" />' in admin_html.text
 
     # Prefixed API works (proxy preserves /studio)
     r_prefixed = client.get("/studio/api/health")

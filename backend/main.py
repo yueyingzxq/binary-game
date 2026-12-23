@@ -82,7 +82,9 @@ class BasePathMiddleware:
                     bp_bytes = self.base_path.encode("utf-8")
                     if raw_path.startswith(bp_bytes + b"/"):
                         new_scope["raw_path"] = raw_path[len(bp_bytes) :] or b"/"
-                new_scope["root_path"] = self.base_path
+                # Keep root_path empty because base_path was already stripped from path;
+                # otherwise Starlette's Mount("/assets", ...) computes the wrong subpath and returns 404.
+                new_scope["root_path"] = ""
                 await self.app(new_scope, receive, send)
                 return
         await self.app(scope, receive, send)
