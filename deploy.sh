@@ -4,12 +4,13 @@
 #
 # 支持 3 种部署模式（均支持自定义域名、自定义端口与自定义 BASE_PATH 路径）：
 #   1) caddy  — 独立域名自动申请/续期 Let's Encrypt HTTPS [推荐]
-#   2) ssl    — 自定义 HTTPS 端口 (如 8443) + 自动探测复用服务器已有 SSL 证书
+#   2) ssl    — 自定义 HTTPS 端口 (如 8443) + 智能匹配复用或自动申请新域名 SSL 证书
 #   3) proxy  — 仅启动后端容器，挂接服务器现有 Caddy/Nginx 443 反向代理
 #
 # 常用命令：
 #   ./deploy.sh                  启动服务（首次无 .env 时自动进入交互式向导）
 #   ./deploy.sh init             重新运行交互式配置向导
+#   ./deploy.sh cert             智能匹配复用或为当前域名重新申请/更换 SSL 证书
 #   ./deploy.sh render           仅根据 .env 重新生成 Caddyfile / Nginx 配置
 #   ./deploy.sh up               构建并启动当前 DEPLOY_MODE 对应容器
 #   ./deploy.sh update           git pull --ff-only + 重新生成配置 + 重建重启
@@ -95,6 +96,42 @@ env_get() {
     fi
 }
 
+# 更新或追加 .env 中的某个键值
+env_set() {
+    local key="$1"
+    local val="$2"
+    if [ ! -f "$APP_DIR/.env" ]; then
+        echo "${key}=${val}" > "$APP_DIR/.env"
+        return
+    fi
+    if grep -qE "^${key}=" "$APP_DIR/.env"; then
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$APP_DIR/.env" "$key" "$val" <<'PYEOF'
+import sys
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path, "r", encoding="utf-8").read().splitlines()
+out = []
+replaced = False
+for line in lines:
+    if line.startswith(f"{key}="):
+        out.append(f"{key}={val}")
+        replaced = True
+    else:
+        out.append(line)
+if not replaced:
+    out.append(f"{key}={val}")
+open(path, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+PYEOF
+        else
+            local escaped
+            escaped=$(printf '%s\n' "$val" | sed 's/[&/\]/\\&/g')
+            sed -i "s|^${key}=.*|${key}=${escaped}|" "$APP_DIR/.env"
+        fi
+    else
+        echo "${key}=${val}" >> "$APP_DIR/.env"
+    fi
+}
+
 normalize_base_path() {
     local raw="${1:-}"
     raw="$(echo "$raw" | xargs)"
@@ -136,72 +173,417 @@ is_port_in_use() {
     return 1
 }
 
-# 自动扫描服务器已有 SSL 证书（沿袭 marksix-hub 经验，支持 Docker Caddy 卷 / Certbot / 本机 Caddy / acme.sh）
+# 提取证书内所有 DNS SAN（小写逗号分隔；若无 SAN 则回退到 CN / 文件名）
+extract_cert_sans() {
+    local cert="$1"
+    local fallback="${2:-}"
+    local sans=""
+    if command -v openssl >/dev/null 2>&1; then
+        sans=$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+            | grep -oE 'DNS:[^,[:space:]]+' \
+            | sed 's/^DNS://I' \
+            | tr '[:upper:]' '[:lower:]' \
+            | paste -sd ',' - || true)
+        if [ -z "$sans" ]; then
+            sans=$(openssl x509 -in "$cert" -noout -subject 2>/dev/null \
+                | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' \
+                | head -n 1 \
+                | tr '[:upper:]' '[:lower:]' \
+                | xargs || true)
+        fi
+    fi
+    if [ -z "$sans" ] && [ -n "$fallback" ]; then
+        sans=$(echo "$fallback" | tr '[:upper:]' '[:lower:]')
+    fi
+    echo "$sans"
+}
+
+# 判断目标域名是否被证书 SAN 列表覆盖（支持精确匹配和单级通配符 *.example.com）
+cert_matches_domain() {
+    local domain
+    domain=$(echo "$1" | tr '[:upper:]' '[:lower:]' | xargs)
+    local sans_csv="$2"
+    [ -z "$domain" ] || [ -z "$sans_csv" ] && return 1
+
+    local IFS=','
+    local entry
+    for entry in $sans_csv; do
+        entry=$(echo "$entry" | tr '[:upper:]' '[:lower:]' | xargs)
+        [ -z "$entry" ] && continue
+        if [ "$entry" = "$domain" ]; then
+            return 0
+        fi
+        # 单级通配符匹配：*.yyflyinthesky.com 可匹配 neo.yyflyinthesky.com，不匹配 a.b.yyflyinthesky.com 或 yyflyinthesky.com
+        if [[ "$entry" == \*.* ]]; then
+            local suffix="${entry#\*.}"
+            if [[ "$domain" == *."$suffix" ]]; then
+                local prefix="${domain%."$suffix"}"
+                if [ -n "$prefix" ] && [[ "$prefix" != *.* ]]; then
+                    return 0
+                fi
+            fi
+        fi
+    done
+    return 1
+}
+
+_append_detected_cert() {
+    local cert="$1"
+    local key="$2"
+    local label_fallback="$3"
+    local seen_cert
+    for seen_cert in "${DETECTED_CERTS[@]+"${DETECTED_CERTS[@]}"}"; do
+        [ "$seen_cert" = "$cert" ] && return 0
+    done
+    local sans primary
+    sans=$(extract_cert_sans "$cert" "$label_fallback")
+    primary="${sans%%,*}"
+    [ -z "$primary" ] && primary="$label_fallback"
+    DETECTED_CERTS+=("$cert")
+    DETECTED_KEYS+=("$key")
+    DETECTED_DOMAINS+=("$primary")
+    DETECTED_SANS+=("$sans")
+}
+
+# 自动扫描服务器已有 SSL 证书（过滤内部 local CA 根/中间证书并按优先级去重）
 auto_detect_certificates() {
     DETECTED_CERTS=()
     DETECTED_KEYS=()
     DETECTED_DOMAINS=()
+    DETECTED_SANS=()
 
+    # 1. 本项目已管理的 ./certs/<domain>/
+    if [ -d "$APP_DIR/certs" ]; then
+        for cert in "$APP_DIR/certs"/*/fullchain.pem; do
+            [ -f "$cert" ] || continue
+            local dir key
+            dir=$(dirname "$cert")
+            key="$dir/privkey.pem"
+            [ -f "$key" ] && _append_detected_cert "$cert" "$key" "$(basename "$dir")"
+        done
+    fi
+
+    # 2. Let's Encrypt / Certbot
+    if [ -d "/etc/letsencrypt/live" ]; then
+        for cert in /etc/letsencrypt/live/*/fullchain.pem; do
+            [ -f "$cert" ] || continue
+            local dir key
+            dir=$(dirname "$cert")
+            key="$dir/privkey.pem"
+            [ -f "$key" ] && _append_detected_cert "$cert" "$key" "$(basename "$dir")"
+        done
+    fi
+
+    # 3. acme.sh（同一目录优先使用 fullchain.cer，避免与裸 .cer 重复）
+    if [ -d "$HOME/.acme.sh" ]; then
+        for dir in "$HOME/.acme.sh"/*; do
+            [ -d "$dir" ] || continue
+            local dname key cert=""
+            dname=$(basename "$dir")
+            [[ "$dname" == "ca" || "$dname" == "http.header" ]] && continue
+            key=$(find "$dir" -maxdepth 1 -name "*.key" 2>/dev/null | head -n 1 || true)
+            [ -z "$key" ] || [ ! -f "$key" ] && continue
+            if [ -f "$dir/fullchain.cer" ]; then
+                cert="$dir/fullchain.cer"
+            else
+                cert=$(find "$dir" -maxdepth 1 -name "*.cer" ! -name "ca.cer" 2>/dev/null | head -n 1 || true)
+            fi
+            [ -n "$cert" ] && [ -f "$cert" ] && _append_detected_cert "$cert" "$key" "${dname%_ecc}"
+        done
+    fi
+
+    # 4. Docker 命名卷（跳过 Caddy 内部 pki/authorities 的 root.crt / intermediate.crt）
     if [ -d "/var/lib/docker/volumes" ]; then
         while IFS= read -r cert; do
-            local dir key domain=""
+            case "$cert" in
+                */pki/authorities/*|*/root.crt|*/intermediate.crt) continue ;;
+            esac
+            local dir key
             dir=$(dirname "$cert")
             key=$(find "$dir" -maxdepth 1 -name "*.key" 2>/dev/null | head -n 1 || true)
-            if [ -n "$key" ] && [ -f "$key" ]; then
-                if command -v openssl >/dev/null 2>&1; then
-                    domain=$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^, ]*' | head -n 1 | cut -d':' -f2 || true)
-                fi
-                [ -z "$domain" ] && domain=$(basename "$cert" .crt)
-                DETECTED_CERTS+=("$cert")
-                DETECTED_KEYS+=("$key")
-                DETECTED_DOMAINS+=("$domain")
-            fi
+            [ -n "$key" ] && [ -f "$key" ] && _append_detected_cert "$cert" "$key" "$(basename "$cert" .crt)"
         done < <(find /var/lib/docker/volumes -type f \( -name "*.crt" -o -name "fullchain.pem" \) 2>/dev/null || true)
     fi
 
-    if [ -d "/etc/letsencrypt/live" ]; then
-        for cert in /etc/letsencrypt/live/*/fullchain.pem; do
-            if [ -f "$cert" ]; then
-                local dir key
-                dir=$(dirname "$cert")
-                key="$dir/privkey.pem"
-                if [ -f "$key" ]; then
-                    DETECTED_CERTS+=("$cert")
-                    DETECTED_KEYS+=("$key")
-                    DETECTED_DOMAINS+=("$(basename "$dir")")
-                fi
-            fi
-        done
-    fi
-
+    # 5. 本机 Caddy 证书目录
     for caddy_dir in /var/lib/caddy/.local/share/caddy/certificates "$HOME/.local/share/caddy/certificates"; do
         if [ -d "$caddy_dir" ]; then
             while IFS= read -r cert; do
+                case "$cert" in
+                    */pki/authorities/*|*/root.crt|*/intermediate.crt) continue ;;
+                esac
                 local dir key
                 dir=$(dirname "$cert")
                 key=$(find "$dir" -maxdepth 1 -name "*.key" 2>/dev/null | head -n 1 || true)
-                if [ -n "$key" ] && [ -f "$key" ]; then
-                    DETECTED_CERTS+=("$cert")
-                    DETECTED_KEYS+=("$key")
-                    DETECTED_DOMAINS+=("$(basename "$cert" .crt)")
-                fi
+                [ -n "$key" ] && [ -f "$key" ] && _append_detected_cert "$cert" "$key" "$(basename "$cert" .crt)"
             done < <(find "$caddy_dir" -type f -name "*.crt" 2>/dev/null || true)
         fi
     done
+}
 
-    if [ -d "$HOME/.acme.sh" ]; then
-        for cert in "$HOME/.acme.sh"/*/*.cer; do
-            if [ -f "$cert" ] && [[ "$cert" != *"ca.cer"* ]]; then
-                local dir key
-                dir=$(dirname "$cert")
-                key=$(find "$dir" -maxdepth 1 -name "*.key" 2>/dev/null | head -n 1 || true)
-                if [ -n "$key" ] && [ -f "$key" ]; then
-                    DETECTED_CERTS+=("$cert")
-                    DETECTED_KEYS+=("$key")
-                    DETECTED_DOMAINS+=("$(basename "$dir")")
-                fi
+# 确保安装 acme.sh 并默认使用 Let's Encrypt
+ensure_acme_sh() {
+    local domain="${1:-example.com}"
+    if [ -x "$HOME/.acme.sh/acme.sh" ]; then
+        ACME_SH="$HOME/.acme.sh/acme.sh"
+        return 0
+    fi
+    if command -v acme.sh >/dev/null 2>&1; then
+        ACME_SH="$(command -v acme.sh)"
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        err "未检测到 curl，无法自动安装 acme.sh。"
+        return 1
+    fi
+    read -r -p "请输入证书通知邮箱 (默认: admin@${domain}): " acme_email
+    acme_email="${acme_email:-admin@${domain}}"
+    info "正在安装 acme.sh..."
+    if ! curl -fsSL https://get.acme.sh | sh -s "email=${acme_email}"; then
+        err "acme.sh 安装失败。"
+        return 1
+    fi
+    ACME_SH="$HOME/.acme.sh/acme.sh"
+    "$ACME_SH" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+    ok "acme.sh 安装完成！"
+}
+
+# 使用 acme.sh 为新域名申请 Let's Encrypt 证书并安装到 ./certs/<domain>/
+issue_new_certificate() {
+    local domain="$1"
+    ensure_acme_sh "$domain" || return 1
+
+    local port80_busy=0
+    if is_port_in_use 80; then
+        port80_busy=1
+    fi
+
+    echo ""
+    echo -e "${CYAN}请选择为 ${BOLD}${domain}${NC}${CYAN} 申请 SSL 证书的验证方式：${NC}"
+    if [ "$port80_busy" -eq 1 ]; then
+        warn "检测到 80 端口已被占用，推荐使用 DNS-01 验证（无需停掉现有服务）。"
+        echo -e "  ${BOLD}1)${NC} DNS-01 API 自动验证（Cloudflare / 阿里云 / 腾讯云 DNSPod，支持自动续期） ${GREEN}[推荐]${NC}"
+        echo -e "  ${BOLD}2)${NC} DNS-01 手动添加 TXT 记录验证（通用，无需 API Token）"
+        echo -e "  ${BOLD}3)${NC} HTTP-01 Standalone 独立验证（需先临时释放 80 端口）"
+        read -r -p "请选择 [1-3] (默认: 1): " acme_method
+        acme_method="${acme_method:-1}"
+    else
+        echo -e "  ${BOLD}1)${NC} HTTP-01 Standalone 独立验证（80 端口空闲，最简单，支持自动续期） ${GREEN}[推荐]${NC}"
+        echo -e "  ${BOLD}2)${NC} DNS-01 API 自动验证（Cloudflare / 阿里云 / 腾讯云 DNSPod，支持自动续期）"
+        echo -e "  ${BOLD}3)${NC} DNS-01 手动添加 TXT 记录验证（通用，无需 API Token）"
+        read -r -p "请选择 [1-3] (默认: 1): " acme_method_free
+        acme_method_free="${acme_method_free:-1}"
+        case "$acme_method_free" in
+            1) acme_method="3" ;;
+            2) acme_method="1" ;;
+            *) acme_method="2" ;;
+        esac
+    fi
+
+    case "$acme_method" in
+        1)
+            echo ""
+            echo -e "请选择 DNS 服务商："
+            echo -e "  ${BOLD}1)${NC} Cloudflare (dns_cf)"
+            echo -e "  ${BOLD}2)${NC} 阿里云 DNS (dns_ali)"
+            echo -e "  ${BOLD}3)${NC} 腾讯云 DNSPod (dns_dp)"
+            echo -e "  ${BOLD}4)${NC} 其他自定义 acme.sh DNS 插件"
+            read -r -p "请选择 [1-4] (默认: 1): " dns_choice
+            dns_choice="${dns_choice:-1}"
+
+            local dns_plugin="dns_cf"
+            case "$dns_choice" in
+                1)
+                    dns_plugin="dns_cf"
+                    read -r -p "请输入 Cloudflare API Token (需要 Zone.DNS Edit 权限): " cf_token
+                    export CF_Token="$cf_token"
+                    ;;
+                2)
+                    dns_plugin="dns_ali"
+                    read -r -p "请输入阿里云 Ali_Key: " ali_key
+                    read -r -p "请输入阿里云 Ali_Secret: " ali_secret
+                    export Ali_Key="$ali_key"
+                    export Ali_Secret="$ali_secret"
+                    ;;
+                3)
+                    dns_plugin="dns_dp"
+                    read -r -p "请输入腾讯云 DP_Id: " dp_id
+                    read -r -p "请输入腾讯云 DP_Key: " dp_key
+                    export DP_Id="$dp_id"
+                    export DP_Key="$dp_key"
+                    ;;
+                *)
+                    read -r -p "请输入 acme.sh DNS 插件名（如 dns_namecheap / dns_aws）: " dns_plugin
+                    warn "请确认已提前在当前 Shell 导出该插件所需的环境变量。"
+                    ;;
+            esac
+
+            info "正在通过 ${dns_plugin} 申请 ${domain} 证书..."
+            "$ACME_SH" --issue --server letsencrypt --dns "$dns_plugin" -d "$domain" --keylength ec-256 || return 1
+            ;;
+        2)
+            info "正在生成 DNS-01 手动验证 TXT 记录..."
+            "$ACME_SH" --issue --server letsencrypt --dns -d "$domain" --keylength ec-256 \
+                --yes-I-know-dns-manual-mode-enough-go-ahead-please || true
+            echo ""
+            warn "请在你的域名 DNS 控制台添加上面提示的 _acme-challenge.${domain} TXT 记录。"
+            read -r -p "添加并等待生效（一般 1~2 分钟）后，按回车继续验证..." _
+            "$ACME_SH" --renew -d "$domain" --ecc \
+                --yes-I-know-dns-manual-mode-enough-go-ahead-please || return 1
+            ;;
+        3)
+            if [ "$port80_busy" -eq 1 ]; then
+                warn "80 端口当前仍被占用，若申请失败请改用 DNS-01 验证或先释放 80 端口。"
             fi
+            info "正在通过 HTTP-01 Standalone 申请 ${domain} 证书..."
+            "$ACME_SH" --issue --server letsencrypt -d "$domain" --standalone --keylength ec-256 || return 1
+            ;;
+    esac
+
+    local target_dir="$APP_DIR/certs/${domain}"
+    mkdir -p "$target_dir"
+    info "正在安装证书到 ${target_dir}..."
+    if ! "$ACME_SH" --install-cert -d "$domain" --ecc \
+        --fullchain-file "${target_dir}/fullchain.pem" \
+        --key-file "${target_dir}/privkey.pem" \
+        --reloadcmd "docker restart nowcraft-nginx 2>/dev/null || true"; then
+        "$ACME_SH" --install-cert -d "$domain" \
+            --fullchain-file "${target_dir}/fullchain.pem" \
+            --key-file "${target_dir}/privkey.pem" \
+            --reloadcmd "docker restart nowcraft-nginx 2>/dev/null || true" || return 1
+    fi
+
+    if [ ! -s "${target_dir}/fullchain.pem" ] || [ ! -s "${target_dir}/privkey.pem" ]; then
+        err "证书文件安装异常（文件不存在或为空）。"
+        return 1
+    fi
+
+    RESOLVED_CERT_DIR="$target_dir"
+    RESOLVED_CERT_FILE="fullchain.pem"
+    RESOLVED_KEY_FILE="privkey.pem"
+    ok "新证书申请并安装完成: ${target_dir}/fullchain.pem"
+}
+
+# 手动输入并校验本地证书路径
+prompt_manual_certificate() {
+    while true; do
+        read -r -p "请输入证书文件完整路径 (fullchain.pem/crt): " manual_cert
+        read -r -p "请输入私钥文件完整路径 (privkey.pem/key): " manual_key
+        if [ -n "$manual_cert" ] && [ -n "$manual_key" ] && [ -s "$manual_cert" ] && [ -s "$manual_key" ]; then
+            RESOLVED_CERT_DIR="$(cd "$(dirname "$manual_cert")" && pwd)"
+            RESOLVED_CERT_FILE="$(basename "$manual_cert")"
+            RESOLVED_KEY_FILE="$(basename "$manual_key")"
+            ok "已使用手动证书: ${RESOLVED_CERT_DIR}/${RESOLVED_CERT_FILE}"
+            return 0
+        fi
+        err "证书或私钥路径不存在/为空，请重新输入。"
+    done
+}
+
+# 智能解析 SSL 证书：域名匹配则直接复用，不匹配则引导自动申请新证书
+resolve_ssl_certificate() {
+    local domain="$1"
+    RESOLVED_CERT_DIR=""
+    RESOLVED_CERT_FILE="fullchain.pem"
+    RESOLVED_KEY_FILE="privkey.pem"
+
+    info "正在探测服务器已有 SSL 证书并与域名 ${BOLD}${domain}${NC} 比对..."
+    auto_detect_certificates
+
+    local matched_indices=()
+    local i
+    for i in "${!DETECTED_CERTS[@]}"; do
+        if cert_matches_domain "$domain" "${DETECTED_SANS[$i]}"; then
+            matched_indices+=("$i")
+        fi
+    done
+
+    local num_matched=${#matched_indices[@]}
+    local num_total=${#DETECTED_CERTS[@]}
+
+    if [ "$num_matched" -gt 0 ]; then
+        ok "找到 ${num_matched} 份匹配 ${BOLD}${domain}${NC} 的现有证书："
+        local k=1 idx
+        for idx in "${matched_indices[@]}"; do
+            echo -e "  ${BOLD}${k})${NC} 覆盖域名: ${GREEN}${DETECTED_SANS[$idx]}${NC}"
+            echo -e "      证书: ${DETECTED_CERTS[$idx]}"
+            k=$((k + 1))
         done
+        echo -e "  ${BOLD}n)${NC} 不复用，为 ${domain} 重新申请新证书 (acme.sh)"
+        echo -e "  ${BOLD}m)${NC} 手动输入证书与私钥路径"
+        read -r -p "请选择 [默认 1 直接复用]: " match_choice
+        match_choice="${match_choice:-1}"
+
+        if [ "$match_choice" = "n" ] || [ "$match_choice" = "N" ]; then
+            issue_new_certificate "$domain" && return 0
+            warn "自动申请未完成，切换为手动指定证书。"
+            prompt_manual_certificate
+            return 0
+        elif [ "$match_choice" = "m" ] || [ "$match_choice" = "M" ]; then
+            prompt_manual_certificate
+            return 0
+        elif [ "$match_choice" -ge 1 ] 2>/dev/null && [ "$match_choice" -le "$num_matched" ]; then
+            local chosen_idx="${matched_indices[$((match_choice - 1))]}"
+            RESOLVED_CERT_DIR="$(cd "$(dirname "${DETECTED_CERTS[$chosen_idx]}")" && pwd)"
+            RESOLVED_CERT_FILE="$(basename "${DETECTED_CERTS[$chosen_idx]}")"
+            RESOLVED_KEY_FILE="$(basename "${DETECTED_KEYS[$chosen_idx]}")"
+            ok "将直接复用匹配证书: ${RESOLVED_CERT_DIR}/${RESOLVED_CERT_FILE}"
+            return 0
+        else
+            local chosen_idx="${matched_indices[0]}"
+            RESOLVED_CERT_DIR="$(cd "$(dirname "${DETECTED_CERTS[$chosen_idx]}")" && pwd)"
+            RESOLVED_CERT_FILE="$(basename "${DETECTED_CERTS[$chosen_idx]}")"
+            RESOLVED_KEY_FILE="$(basename "${DETECTED_KEYS[$chosen_idx]}")"
+            ok "将直接复用匹配证书: ${RESOLVED_CERT_DIR}/${RESOLVED_CERT_FILE}"
+            return 0
+        fi
+    else
+        if [ "$num_total" -gt 0 ]; then
+            warn "未找到匹配 ${BOLD}${domain}${NC} 的证书（服务器上现有证书仅覆盖其他域名）："
+            for i in "${!DETECTED_CERTS[@]}"; do
+                echo -e "    • ${DETECTED_SANS[$i]}  (${DETECTED_CERTS[$i]})"
+            done
+        else
+            warn "服务器上未探测到任何可用 SSL 证书。"
+        fi
+        echo ""
+        echo -e "请选择处理方式："
+        echo -e "  ${BOLD}1)${NC} 为 ${BOLD}${domain}${NC} 自动申请新 SSL 证书 (acme.sh) ${GREEN}[推荐]${NC}"
+        echo -e "  ${BOLD}2)${NC} 手动输入证书与私钥完整路径"
+        if [ "$num_total" -gt 0 ]; then
+            echo -e "  ${BOLD}3)${NC} 强制从以上现有其他域名证书中选择（浏览器会提示域名不匹配）"
+        fi
+        read -r -p "请输入选项 (默认: 1): " nomatch_choice
+        nomatch_choice="${nomatch_choice:-1}"
+
+        case "$nomatch_choice" in
+            1)
+                if issue_new_certificate "$domain"; then
+                    return 0
+                fi
+                err "证书申请失败。你可以修复 DNS/端口后重试 ./deploy.sh cert，或现在手动指定证书路径："
+                prompt_manual_certificate
+                ;;
+            3)
+                if [ "$num_total" -gt 0 ]; then
+                    for i in "${!DETECTED_CERTS[@]}"; do
+                        echo -e "  ${BOLD}$((i+1)))${NC} ${DETECTED_SANS[$i]}  (${DETECTED_CERTS[$i]})"
+                    done
+                    read -r -p "请选择证书编号 [1-${num_total}] (默认: 1): " force_idx
+                    force_idx="${force_idx:-1}"
+                    local idx=$((force_idx - 1))
+                    RESOLVED_CERT_DIR="$(cd "$(dirname "${DETECTED_CERTS[$idx]}")" && pwd)"
+                    RESOLVED_CERT_FILE="$(basename "${DETECTED_CERTS[$idx]}")"
+                    RESOLVED_KEY_FILE="$(basename "${DETECTED_KEYS[$idx]}")"
+                    warn "已强制选定证书: ${RESOLVED_CERT_DIR}/${RESOLVED_CERT_FILE}"
+                else
+                    prompt_manual_certificate
+                fi
+                ;;
+            *)
+                prompt_manual_certificate
+                ;;
+        esac
     fi
 }
 
@@ -440,7 +822,7 @@ interactive_init() {
 
     echo -e "请选择部署网络模式："
     echo -e "  ${BOLD}1)${NC} caddy  — 独立域名自动申请/续期 HTTPS（默认 80/443） ${GREEN}[独立站点推荐]${NC}"
-    echo -e "  ${BOLD}2)${NC} ssl    — 自定义 HTTPS 端口（如 8443）并复用服务器已有证书"
+    echo -e "  ${BOLD}2)${NC} ssl    — 自定义 HTTPS 端口（如 8443）· 域名匹配复用证书，否则自动申请新证书"
     echo -e "  ${BOLD}3)${NC} proxy  — 仅启动后端容器，挂接现有 443 反代（支持自定义子路径）"
     read -r -p "请输入选项 [1-3] (默认: 1): " mode_choice
     mode_choice="${mode_choice:-1}"
@@ -481,38 +863,10 @@ interactive_init() {
         read -r -p "请输入自定义 HTTPS 监听端口 (默认: 8443): " input_https
         https_port="${input_https:-8443}"
 
-        info "正在自动探测服务器已有 SSL 证书..."
-        auto_detect_certificates
-        local num_certs=${#DETECTED_CERTS[@]}
-        if [ "$num_certs" -gt 0 ]; then
-            ok "探测到 ${num_certs} 处可用证书："
-            for i in "${!DETECTED_CERTS[@]}"; do
-                echo -e "  ${BOLD}$((i+1)))${NC} 域名: ${CYAN}${DETECTED_DOMAINS[$i]}${NC}"
-                echo -e "      证书: ${DETECTED_CERTS[$i]}"
-            done
-            read -r -p "请选择证书编号 [1-${num_certs}] (或输入 0 手动填写): " cert_idx
-            cert_idx="${cert_idx:-1}"
-            if [ "$cert_idx" != "0" ] && [ "$cert_idx" -ge 1 ] 2>/dev/null && [ "$cert_idx" -le "$num_certs" ]; then
-                local idx=$((cert_idx - 1))
-                ssl_certs_dir="$(cd "$(dirname "${DETECTED_CERTS[$idx]}")" && pwd)"
-                ssl_cert_file="$(basename "${DETECTED_CERTS[$idx]}")"
-                ssl_key_file="$(basename "${DETECTED_KEYS[$idx]}")"
-                ok "已选定: ${ssl_certs_dir}/${ssl_cert_file}"
-            else
-                read -r -p "请输入证书文件完整路径 (fullchain.pem/crt): " manual_cert
-                read -r -p "请输入私钥文件完整路径 (privkey.pem/key): " manual_key
-                ssl_certs_dir="$(dirname "$manual_cert")"
-                ssl_cert_file="$(basename "$manual_cert")"
-                ssl_key_file="$(basename "$manual_key")"
-            fi
-        else
-            warn "未自动检测到已有证书，请手动输入路径："
-            read -r -p "请输入证书文件完整路径 (fullchain.pem/crt): " manual_cert
-            read -r -p "请输入私钥文件完整路径 (privkey.pem/key): " manual_key
-            ssl_certs_dir="$(dirname "$manual_cert")"
-            ssl_cert_file="$(basename "$manual_cert")"
-            ssl_key_file="$(basename "$manual_key")"
-        fi
+        resolve_ssl_certificate "$domain"
+        ssl_certs_dir="$RESOLVED_CERT_DIR"
+        ssl_cert_file="$RESOLVED_CERT_FILE"
+        ssl_key_file="$RESOLVED_KEY_FILE"
     else
         read -r -p "后端监听地址 (同机反代用 127.0.0.1，跨容器/局域网用 0.0.0.0，默认: 127.0.0.1): " input_bind
         app_bind_host="${input_bind:-127.0.0.1}"
@@ -792,6 +1146,27 @@ cmd_import() {
     ok "跨机迁移完成！"
 }
 
+cmd_cert() {
+    ensure_env
+    local domain
+    domain=$(env_get DOMAIN "")
+    if [ -z "$domain" ] || [ "$domain" = "example.com" ]; then
+        read -r -p "请输入要匹配/申请证书的域名: " domain
+        env_set DOMAIN "$domain"
+    fi
+    resolve_ssl_certificate "$domain"
+    env_set SSL_CERTS_DIR "$RESOLVED_CERT_DIR"
+    env_set SSL_CERT_FILE "$RESOLVED_CERT_FILE"
+    env_set SSL_KEY_FILE "$RESOLVED_KEY_FILE"
+    render_gateway_configs_safe
+    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "nowcraft-nginx"; then
+        info "检测到 nowcraft-nginx 正在运行，正在重建挂载新证书..."
+        detect_compose
+        $DC --profile ssl up -d --force-recreate nginx-ssl
+    fi
+    ok "SSL 证书配置已更新！"
+}
+
 cmd_reset_admin() {
     local user="${1:-}"
     local pass="${2:-}"
@@ -843,6 +1218,7 @@ cmd_doctor() {
 CMD="${1:-up}"
 case "$CMD" in
     init)        interactive_init ;;
+    cert)        cmd_cert ;;
     render)      ensure_env; render_gateway_configs_safe ;;
     up)          cmd_up ;;
     update)      cmd_update ;;
@@ -858,7 +1234,7 @@ case "$CMD" in
     doctor)      cmd_doctor ;;
     *)
         echo "未知命令: $CMD"
-        echo "用法: ./deploy.sh [init|render|up|update|ps|logs|restart|down|backup|restore|export|import|reset-admin|doctor]"
+        echo "用法: ./deploy.sh [init|cert|render|up|update|ps|logs|restart|down|backup|restore|export|import|reset-admin|doctor]"
         exit 1
         ;;
 esac

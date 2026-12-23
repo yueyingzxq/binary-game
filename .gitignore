@@ -11,9 +11,10 @@ data/
 *.db-wal
 *.db-shm
 
-# Generated gateway configs
+# Generated gateway configs & local SSL certs
 Caddyfile
 nginx/docker-nginx.conf
+certs/
 
 # Python
 __pycache__/

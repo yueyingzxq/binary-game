@@ -40,7 +40,7 @@ chmod +x deploy.sh
 首次运行没有 `.env` 时，`deploy.sh` 会自动进入交互式向导，引导你选择：
 
 1. **`caddy`（推荐 · 独立站点自动 HTTPS）**：填域名和路径，内置 Caddy 2 自动申请并续期 Let's Encrypt 证书。
-2. **`ssl`（自定义 HTTPS 端口 + 复用现有证书）**：若 443 已被占用，脚本会自动全盘探测服务器上已有的 SSL 证书（Docker Caddy 卷 / Certbot / 本机 Caddy / acme.sh），由 Nginx 容器监听自定义端口（如 `8443`）。
+2. **`ssl`（自定义 HTTPS 端口 + 智能匹配/自动申请证书）**：若 443 已被占用，脚本会自动扫描服务器已有证书（自动过滤 Caddy 内部 CA 根/中间证书并按域名去重）与你输入的域名比对——**覆盖当前域名则直接复用**（含单级通配符 `*.yourdomain.com`），**不匹配则通过 `acme.sh` 自动申请新证书**（支持 DNS-01 API / 手动 TXT / HTTP-01，即使 80 和 443 都被占用也可零停机签发），由 Nginx 容器监听自定义端口（如 `8443`）。
 3. **`proxy`（仅后端容器 · 挂接现有 443 反代）**：只启动 `nowcraft-app` 并绑定自定义本地端口（如 `127.0.0.1:8000`），脚本自动打印可直接粘贴进现有 Caddyfile / Nginx 的反代配置段。
 
 > 完整步骤与 Oracle Cloud 防火墙/安全列表避坑说明请查看 [docs/部署文档.md](docs/部署文档.md)。
@@ -52,6 +52,7 @@ chmod +x deploy.sh
 | 命令 | 说明 |
 | :--- | :--- |
 | `./deploy.sh init` | 重新运行交互式配置向导并生成 `.env` / 网关配置 |
+| `./deploy.sh cert` | 智能匹配复用或为当前域名重新申请/更换 SSL 证书 |
 | `./deploy.sh up` | 构建并启动当前模式对应容器 |
 | `./deploy.sh update` | `git pull --ff-only` + 重建平滑上线 |
 | `./deploy.sh ps` / `status` | 查看容器运行状态与健康检查 |
